@@ -1,0 +1,1045 @@
+#!/bin/bash
+# supabase-local: self-hosted Supabase projects on this computer, built on the
+# official Supabase Docker setup. One command for everything: ./sb help
+#
+# Written for the bash 3.2 that macOS ships. Works on Linux too.
+
+set -u
+set -o pipefail
+
+KIT="$(cd "$(dirname "$0")" && pwd)"
+SB_HOME="${SB_HOME:-$KIT}"
+PROJECTS="$SB_HOME/projects"
+BACKUPS="${SB_BACKUPS:-$SB_HOME/backups}"
+CACHE="$SB_HOME/.cache"
+LOGS="$SB_HOME/logs"
+UPSTREAM_TAG="$(cat "$KIT/UPSTREAM_VERSION")"
+KIT_VERSION="$(cat "$KIT/VERSION")"
+KEEP="${SB_KEEP:-14}"
+OS="$(uname -s)"
+
+# ── Talking ──────────────────────────────────────────────────────────────────
+if [ -t 1 ]; then B=$'\033[1m'; G=$'\033[32m'; R=$'\033[31m'; Y=$'\033[33m'; N=$'\033[0m'; else B=""; G=""; R=""; Y=""; N=""; fi
+say() { printf '%s\n' "$*"; }
+step() { printf '%s\n' "${B}$*${N}"; }
+ok() { printf '  %sok%s    %s\n' "$G" "$N" "$*"; }
+warn() { printf '  %scheck%s %s\n' "$Y" "$N" "$*"; }
+bad() { printf '  %sFAIL%s  %s\n' "$R" "$N" "$*"; }
+die() { printf '%s\n' "${R}Stopped:${N} $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Asks the person to type a word. Nothing destructive happens without it.
+confirm_typed() {
+  local word="$1" reply=""
+  [ "${ASSUME_YES:-0}" = 1 ] && return 0
+  [ -r /dev/tty ] || die "This needs a confirmation at the keyboard. Add --yes to run it without one."
+  printf 'Type %s to go on: ' "$word" > /dev/tty
+  read -r reply < /dev/tty || true
+  [ "$reply" = "$word" ] || die "Not confirmed. Nothing was changed."
+}
+
+# ── Cleaning up, also when the script is stopped half-way (Ctrl-C, logout) ───
+CLEANUP=()
+on_exit() { CLEANUP+=("$1"); }
+forget_exit() { local n=$(( ${#CLEANUP[@]} - 1 )); if [ $n -ge 0 ]; then unset "CLEANUP[$n]"; fi; }
+done_exit() { local n=$(( ${#CLEANUP[@]} - 1 )) c; [ $n -ge 0 ] || return 0; c="${CLEANUP[$n]}"; unset "CLEANUP[$n]"; eval "$c"; return 0; }
+run_cleanup() { while [ ${#CLEANUP[@]} -gt 0 ]; do done_exit; done; }
+guard() { trap run_cleanup EXIT; trap 'exit 130' INT TERM HUP; }
+guard
+
+# ── Small tools that differ between macOS and Linux ──────────────────────────
+sha256() { if have sha256sum; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+now() { date +%Y%m%d-%H%M%S; }
+port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+TMPBASE="${TMPDIR:-/tmp}"; TMPBASE="${TMPBASE%/}"
+new_tmp() { mktemp -d "$TMPBASE/sb.XXXXXX"; }
+
+# Reads KEY from an env file. Never prints anything else.
+get_env() { grep "^$2=" "$1" 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"; }
+# Sets KEY in an env file. The file keeps its permissions.
+set_env() {
+  local file="$1" key="$2" value="$3" tmp
+  if grep -q "^$key=" "$file"; then
+    tmp="$(mktemp "$file.XXXXXX")" || die "Cannot write next to $file"
+    awk -v k="$key" -v v="$value" 'BEGIN { n = length(k) + 1 } substr($0, 1, n) == k "=" { print k "=" v; next } { print }' "$file" > "$tmp" && cat "$tmp" > "$file"
+    rm -f "${tmp:?}"
+  else
+    printf '%s=%s\n' "$key" "$value" >> "$file"
+  fi
+}
+
+# ── Docker ───────────────────────────────────────────────────────────────────
+docker_ready() { docker info >/dev/null 2>&1; }
+need_docker() {
+  have docker || die "Docker is not installed. Run: ./sb install"
+  docker_ready && return 0
+  if [ "$OS" = Darwin ] && [ -d /Applications/Docker.app ]; then
+    say "Starting Docker Desktop ..."
+    open -ga Docker
+    local i=0
+    while [ $i -lt 90 ]; do docker_ready && return 0; sleep 2; i=$((i + 1)); done
+  fi
+  die "Docker is not running. Start Docker Desktop and try again."
+}
+
+# docker compose for the loaded project. It runs with a clean environment, so
+# that a variable exported in your shell (POSTGRES_PASSWORD, for example) can
+# never replace a value of the project's own .env file.
+DC_EXTRA=()
+dc() {
+  local e=(PATH="$PATH" HOME="$HOME" TERM="${TERM:-dumb}")
+  [ -n "${DOCKER_HOST:-}" ] && e+=(DOCKER_HOST="$DOCKER_HOST")
+  [ -n "${DOCKER_CONTEXT:-}" ] && e+=(DOCKER_CONTEXT="$DOCKER_CONTEXT")
+  [ -n "${DOCKER_CONFIG:-}" ] && e+=(DOCKER_CONFIG="$DOCKER_CONFIG")
+  ( cd "$PDIR" && env -i "${e[@]}" ${DC_EXTRA[@]+"${DC_EXTRA[@]}"} docker compose "$@" )
+}
+
+# ── Projects ─────────────────────────────────────────────────────────────────
+valid_name() { [[ "$1" =~ ^[a-z][a-z0-9-]{0,30}$ ]]; }
+list_projects() { [ -d "$PROJECTS" ] || return 0; local d n; for d in "$PROJECTS"/*/; do n="$(basename "$d")"; if valid_name "$n" && [ -f "$d.env" ] && [ -f "${d}docker-compose.yml" ]; then printf '%s\n' "$n"; fi; done 2>/dev/null; }
+load() {
+  PNAME="${1:-}"
+  [ -n "$PNAME" ] || die "Which project? You have: $(list_projects | tr '\n' ' ')"
+  valid_name "$PNAME" || die "\"$PNAME\" is not a project name."
+  PDIR="$PROJECTS/$PNAME"
+  ENVF="$PDIR/.env"
+  [ -f "$ENVF" ] && [ -f "$PDIR/docker-compose.yml" ] || die "There is no project \"$PNAME\". Make one with: ./sb new $PNAME"
+  CPN="$(get_env "$ENVF" COMPOSE_PROJECT_NAME)"
+  [ -n "$CPN" ] || die "$ENVF has no COMPOSE_PROJECT_NAME."
+  API_PORT="$(get_env "$ENVF" API_GW_HTTP_PORT)"
+  DB_PORT="$(get_env "$ENVF" SB_DB_PORT)"
+  TX_PORT="$(get_env "$ENVF" SB_POOLER_TX_PORT)"
+  TENANT="$(get_env "$ENVF" POOLER_TENANT_ID)"
+  URL="http://localhost:$API_PORT"
+}
+is_running() { [ -n "$(dc ps -q db 2>/dev/null)" ] && dc exec -T db pg_isready -U postgres -h localhost >/dev/null 2>&1; }
+pg_image() { dc config --images 2>/dev/null | awk '/^supabase\/postgres:/ && !seen { print; seen = 1 }'; }
+uses_db_volume() { case "$(get_env "$ENVF" COMPOSE_FILE)" in *docker-compose.dbvolume.yml*) return 0 ;; *) return 1 ;; esac; }
+# Archives /data inside a helper container. With the full tar of the database image, a file that changes meanwhile is not an error.
+TAR_DATA='T=$(ls /nix/store/*-gnutar-*/bin/tar 2>/dev/null | head -n 1); W=""; [ -n "$T" ] && W="--warning=no-file-changed --warning=no-file-removed"; ${T:-tar} $W -C /data -czf - .; rc=$?; [ -n "$T" ] && [ $rc = 1 ] && rc=0; exit $rc'
+sql() { dc exec -T db psql -U supabase_admin -d postgres -v ON_ERROR_STOP=1 -qAt "$@"; }
+
+# Removes a folder that may hold files written by a container as another user.
+rm_tree() {
+  local target="${1:?}" img
+  [ -e "$target" ] || return 0
+  # Only inside this kit's own folders, or a temporary folder it made itself.
+  case "$target" in "$SB_HOME"/?*|"$BACKUPS"/?*|"$TMPBASE"/sb.?*) ;; *) die "Not removing $target: it is not one of this kit's folders." ;; esac
+  rm -rf "${target:?}" 2>/dev/null && return 0
+  img="$(docker images --format '{{.Repository}}:{{.Tag}}' 'supabase/postgres' | head -n 1)"
+  [ -n "$img" ] && docker run --rm -v "$(dirname "$target"):/parent" --entrypoint rm "$img" -rf "/parent/$(basename "$target")"
+  rm -rf "${target:?}" 2>/dev/null
+  [ ! -e "$target" ] || die "Could not remove $target"
+}
+
+fetch_upstream() {
+  UP="$CACHE/$(printf '%s' "$UPSTREAM_TAG" | tr '/' '_')"
+  [ -f "$UP/docker/docker-compose.yml" ] && return 0
+  have git || die "git is missing. On a Mac: xcode-select --install"
+  say "Fetching the official Supabase Docker setup, release $UPSTREAM_TAG ..."
+  mkdir -p "$CACHE"; rm_tree "$UP"
+  git clone --filter=blob:none --no-checkout --depth=1 --quiet --branch "$UPSTREAM_TAG" https://github.com/supabase/supabase "$UP" \
+    && ( cd "$UP" && git sparse-checkout init --cone && git sparse-checkout set docker && git checkout --quiet ) \
+    || { rm_tree "$UP"; die "Could not fetch the official setup from github.com/supabase/supabase."; }
+  [ -f "$UP/docker/docker-compose.yml" ] || die "The official setup looks different than expected."
+}
+
+pick_ports() {
+  local i=0
+  while [ $i -lt 40 ]; do
+    P_API=$((8000 + 100 * i)); P_DB=$((5432 + 100 * i)); P_TX=$((6543 + 100 * i))
+    local free=1 p
+    for p in $P_API $P_DB $P_TX; do
+      if port_busy "$p" || grep -qsE "^(API_GW_HTTP_PORT|SB_DB_PORT|SB_POOLER_TX_PORT)=$p\$" "$PROJECTS"/*/.env; then free=0; fi
+    done
+    [ $free = 1 ] && return 0
+    i=$((i + 1))
+  done
+  die "Found no free ports."
+}
+apply_ports() {
+  set_env "$1" API_GW_HTTP_PORT "$P_API"
+  set_env "$1" KONG_HTTP_PORT "$P_API"
+  set_env "$1" SB_DB_PORT "$P_DB"
+  set_env "$1" SB_POOLER_TX_PORT "$P_TX"
+  set_env "$1" SUPABASE_PUBLIC_URL "http://localhost:$P_API"
+  set_env "$1" API_EXTERNAL_URL "http://localhost:$P_API/auth/v1"
+}
+
+cmd_new() {
+  local name="" dbvolume=0 pull=1
+  while [ $# -gt 0 ]; do case "$1" in
+    --db-in-docker-volume) dbvolume=1 ;;
+    --no-pull) pull=0 ;;
+    -*) die "Unknown option $1" ;;
+    *) name="$1" ;;
+  esac; shift; done
+  valid_name "$name" || die "Give the project a short name in small letters, for example: ./sb new main"
+  PDIR="$PROJECTS/$name"; ENVF="$PDIR/.env"
+  [ ! -e "$PDIR" ] || die "The project \"$name\" already exists. Nothing was changed."
+  have openssl || die "openssl is missing."
+  need_docker
+  fetch_upstream
+  pick_ports
+  mkdir -p "$PROJECTS"
+  cp -R "$UP/docker" "$PDIR" || die "Could not create $PDIR"
+  printf 'ref=%s\n' "$UPSTREAM_TAG" > "$PDIR/.supabase-version"
+  ( umask 077; cp "$PDIR/.env.example" "$ENVF" )
+  chmod 600 "$ENVF"
+
+  say "Making passwords and keys for \"$name\" (they go into the project's .env file and are not shown) ..."
+  # The official scripts print what they make. That output is thrown away here.
+  ( cd "$PDIR" && sh utils/generate-keys.sh --update-env >/dev/null 2>"$PDIR/.keys.err" && sh utils/add-new-auth-keys.sh --update-env >/dev/null 2>>"$PDIR/.keys.err" ) \
+    || { rm -f "${PDIR:?}/.env.old" "${PDIR:?}/.env.tmp"; die "Key generation failed. See $PDIR/.keys.err, then remove the folder $PDIR and try again."; }
+  rm -f "${PDIR:?}/.env.old" "${PDIR:?}/.env.tmp" "${PDIR:?}/docker-compose.yml.old" "${PDIR:?}/.keys.err"
+  [ "$(get_env "$ENVF" POSTGRES_PASSWORD)" != "$(get_env "$PDIR/.env.example" POSTGRES_PASSWORD)" ] || die "The database password was not replaced."
+  [ "$(get_env "$ENVF" JWT_SECRET)" != "$(get_env "$PDIR/.env.example" JWT_SECRET)" ] || die "The JWT secret was not replaced."
+  [ -n "$(get_env "$ENVF" SUPABASE_SECRET_KEY)" ] || die "The API keys were not made."
+  grep -q '^ *GOTRUE_JWT_KEYS:' "$PDIR/docker-compose.yml" || die "The new signing keys were not switched on."
+
+  cp "$KIT/compose/docker-compose.mac.yml" "$PDIR/"
+  local files="docker-compose.yml:docker-compose.mac.yml"
+  if [ $dbvolume = 1 ]; then cp "$KIT/compose/docker-compose.dbvolume.yml" "$PDIR/"; files="$files:docker-compose.dbvolume.yml"; fi
+  set_env "$ENVF" COMPOSE_FILE "$files"
+  set_env "$ENVF" COMPOSE_PROJECT_NAME "sb-$name"
+  set_env "$ENVF" POOLER_TENANT_ID "$name"
+  set_env "$ENVF" STUDIO_DEFAULT_PROJECT "$name"
+  set_env "$ENVF" OPENAI_API_KEY ""
+  apply_ports "$ENVF"
+  chmod 600 "$ENVF"
+
+  if [ $dbvolume = 0 ] && [ "$OS" = Darwin ]; then
+    mkdir -p "$PDIR/volumes/db/data"
+    # A copy of a running database's files is not a usable backup. Time Machine gets ./sb backup instead.
+    have tmutil && tmutil addexclusion "$PDIR/volumes/db/data" 2>/dev/null
+  fi
+  if [ $pull = 1 ]; then say "Downloading the Supabase programs. The first time this is several GB ..."; load "$name"; dc pull -q || die "Download failed. Run again later: ./sb pull $name"; fi
+  say ""
+  step "Project \"$name\" is ready."
+  say "  Folder:    $PDIR"
+  say "  Address:   http://localhost:$P_API   (API and dashboard)"
+  say "  Database:  port $P_DB on this computer only"
+  say "Next:  ./sb start $name   then   ./sb test $name"
+}
+
+cmd_start() {
+  load "${1:-}"; need_docker
+  say "Starting \"$PNAME\" ..."
+  if dc up -d --wait --remove-orphans >"$PDIR/.start.log" 2>&1; then
+    : > "$PDIR/.sb-running"
+    say "Running at $URL. Check it with: ./sb test $PNAME"
+  else
+    tail -n 5 "$PDIR/.start.log"; dc ps --format 'table {{.Service}}\t{{.Status}}'
+    die "Not everything started. Look at one service with: ./sb logs $PNAME <service>"
+  fi
+}
+cmd_stop() {
+  load "${1:-}"; need_docker
+  dc down --remove-orphans >/dev/null 2>&1 || die "Could not stop \"$PNAME\"."
+  rm -f "${PDIR:?}/.sb-running"
+  say "\"$PNAME\" is stopped. Its data stays where it is."
+}
+cmd_status() {
+  need_docker
+  local list="${1:-$(list_projects)}" p
+  [ -n "$list" ] || { say "No projects yet. Make one with: ./sb new main"; return 0; }
+  for p in $list; do
+    load "$p"
+    if [ -n "$(dc ps -q 2>/dev/null)" ]; then step "$p  running at $URL"; dc ps --format 'table {{.Service}}\t{{.Status}}'; else step "$p  stopped"; fi
+  done
+}
+cmd_logs() { load "${1:-}"; shift; need_docker; dc logs --tail 100 "$@"; }
+cmd_pull() { load "${1:-}"; need_docker; dc pull; }
+cmd_psql() { load "${1:-}"; shift; need_docker; dc exec db psql -U postgres -d postgres "$@"; }
+cmd_compose() { load "${1:-}"; shift; need_docker; dc "$@"; }
+
+cmd_keys() {
+  local show=0 name=""
+  while [ $# -gt 0 ]; do case "$1" in --secrets) show=1 ;; *) name="$1" ;; esac; shift; done
+  load "$name"
+  local hidden="(hidden; add --secrets to show)"
+  step "Project \"$PNAME\""
+  say "Address for your websites and the dashboard:"
+  say "  $URL"
+  say "Public key (safe in a browser):"
+  say "  $(get_env "$ENVF" SUPABASE_PUBLISHABLE_KEY)"
+  say "  older format, for websites that expect a long \"anon\" key:"
+  say "  $(get_env "$ENVF" ANON_KEY)"
+  say "Secret key (servers only, never in a browser):"
+  if [ $show = 1 ]; then say "  $(get_env "$ENVF" SUPABASE_SECRET_KEY)"; say "  older format (\"service_role\"):"; say "  $(get_env "$ENVF" SERVICE_ROLE_KEY)"; else say "  $hidden"; fi
+  say "Dashboard sign-in:"
+  say "  user $(get_env "$ENVF" DASHBOARD_USERNAME), password $([ $show = 1 ] && get_env "$ENVF" DASHBOARD_PASSWORD || printf '%s' "$hidden")"
+  say "Database:"
+  say "  postgres://postgres.$TENANT:$([ $show = 1 ] && get_env "$ENVF" POSTGRES_PASSWORD || printf '[password]')@localhost:$DB_PORT/postgres"
+  say "All of them are in: $ENVF"
+}
+
+# ── Tests against the running project ────────────────────────────────────────
+# http METHOD PATH KEY [curl options]: prints the status, keeps the answer in $T/body.
+# Keys travel in a config that curl reads from its input, not on the command line.
+http() {
+  local method="$1" path="$2" key="$3"; shift 3
+  { printf 'header = "apikey: %s"\n' "$key"; if [ -n "${BEARER:-}" ]; then printf 'header = "Authorization: Bearer %s"\n' "$BEARER"; fi; } \
+    | curl -sS -K - -o "$T/body" -w '%{http_code}' -X "$method" "$@" "$URL$path" 2>"$T/err" || printf '000'
+}
+json_field() { sed -n 's/.*"'"$1"'":"\([^"]*\)".*/\1/p' "$T/body" | head -n 1; }
+
+cmd_test() {
+  local quiet=0 name=""
+  while [ $# -gt 0 ]; do case "$1" in --quiet) quiet=1 ;; *) name="$1" ;; esac; shift; done
+  load "$name"; need_docker; have curl || die "curl is missing."
+  local fails=0 pub sec pgpw id tag table bucket code user_id token
+  T="$(new_tmp)"; tag="$(openssl rand -hex 4)"; table="sb_selftest_$tag"; bucket="sb-selftest-$tag"; user_id=""
+  pub="$(get_env "$ENVF" SUPABASE_PUBLISHABLE_KEY)"; sec="$(get_env "$ENVF" SUPABASE_SECRET_KEY)"; pgpw="$(get_env "$ENVF" POSTGRES_PASSWORD)"
+  pass() { [ $quiet = 1 ] || ok "$1"; }
+  fail() { bad "$1"; fails=$((fails + 1)); }
+  check() { if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (got $1, expected $2)"; fi; }
+  cleanup_test() {
+    BEARER=""
+    [ -n "$user_id" ] && http DELETE "/auth/v1/admin/users/$user_id" "$sec" >/dev/null
+    http DELETE "/storage/v1/object/$bucket/hello.bin" "$sec" >/dev/null
+    http DELETE "/storage/v1/bucket/$bucket" "$sec" >/dev/null
+    sql -c "drop table if exists public.$table" >/dev/null 2>&1
+    rm_tree "$T"
+  }
+  on_exit cleanup_test
+
+  [ $quiet = 1 ] || step "Testing \"$PNAME\" at $URL"
+
+  # 1. Every service is up.
+  local down; down="$(dc ps -a --format '{{.Service}} {{.State}} {{.Health}}' | awk '$2 != "running" || ($3 != "healthy" && $3 != "") { printf "%s ", $1 }')"
+  if [ -z "$down" ] && [ "$(dc ps -q | wc -l | tr -d ' ')" -ge 11 ]; then pass "all services are running and healthy"; else fail "services not healthy: ${down:-some are missing}"; fi
+
+  # 2. Postgres itself.
+  code="$(dc exec -T db psql -U postgres -d postgres -qAtc 'select current_setting($$server_version$$)' 2>/dev/null)"
+  if [ -n "$code" ]; then pass "Postgres $code answers"; else fail "Postgres does not answer"; fi
+
+  # 3. Postgres the way a website or a tool on this computer reaches it: through the pooler, with the password.
+  local q="select 'reached'" via=""
+  if have psql; then
+    [ "$(PGPASSWORD="$pgpw" PGCONNECT_TIMEOUT=8 psql "postgres://postgres.$TENANT@127.0.0.1:$DB_PORT/postgres" -qAtc "$q" 2>/dev/null)" = reached ] && via="from this computer, port $DB_PORT"
+    [ -n "$via" ] && { [ "$(PGPASSWORD="$pgpw" PGCONNECT_TIMEOUT=8 psql "postgres://postgres.$TENANT@127.0.0.1:$TX_PORT/postgres" -qAtc "$q" 2>/dev/null)" = reached ] || via=""; }
+  fi
+  if [ -z "$via" ]; then
+    DC_EXTRA=(PGPASSWORD="$pgpw" PGCONNECT_TIMEOUT=8)
+    [ "$(dc exec -T -e PGPASSWORD -e PGCONNECT_TIMEOUT db psql "postgres://postgres.$TENANT@supavisor:5432/postgres" -qAtc "$q" 2>/dev/null)" = reached ] \
+      && [ "$(dc exec -T -e PGPASSWORD -e PGCONNECT_TIMEOUT db psql "postgres://postgres.$TENANT@supavisor:6543/postgres" -qAtc "$q" 2>/dev/null)" = reached ] && via="inside Docker"
+    DC_EXTRA=()
+  fi
+  case "$via" in
+    from*) pass "database sign-in with the password works ($via and $TX_PORT)" ;;
+    inside*) if have psql; then fail "the database answers inside Docker, but not on port $DB_PORT of this computer"; else pass "database sign-in with the password works (checked inside Docker; install psql to check the ports too: brew install libpq)"; fi ;;
+    *) fail "database sign-in through the pooler does not work" ;;
+  esac
+  if (exec 3<>"/dev/tcp/127.0.0.1/$DB_PORT") 2>/dev/null; then pass "port $DB_PORT is open on this computer"; else fail "port $DB_PORT is not open"; fi
+
+  # 4. Ports are open on this computer only.
+  local open; open="$(for id in $(dc ps -q api-gw supavisor); do docker port "$id"; done | awk '{ print $NF }' | grep -v '^127\.0\.0\.1:' | tr '\n' ' ')"
+  if [ -z "$open" ]; then pass "ports are open on this computer only, not to the network"; else fail "open to the network: $open"; fi
+
+  # 5. The data API, with a table of its own that is removed again.
+  sql -c "create table public.$table (id int primary key, note text); alter table public.$table enable row level security;
+          create policy read on public.$table for select to anon, authenticated using (true);
+          grant select on public.$table to anon, authenticated; grant all on public.$table to service_role; notify pgrst, 'reload schema';" >/dev/null 2>"$T/sql.err" || fail "could not create a test table: $(head -n 1 "$T/sql.err")"
+  printf '{"id":1,"note":"written through the API"}' > "$T/row.json"
+  local i=0; code=000
+  while [ $i -lt 15 ]; do code="$(http POST "/rest/v1/$table" "$sec" -H 'Content-Type: application/json' --data-binary "@$T/row.json")"; [ "$code" = 201 ] && break; sleep 1; i=$((i + 1)); done
+  check "$code" 201 "data API: the secret key can write"
+  code="$(http GET "/rest/v1/$table?select=note" "$pub")"
+  if [ "$code" = 200 ] && grep -q 'written through the API' "$T/body"; then pass "data API: the public key can read what its rules allow"; else fail "data API: reading with the public key ($code)"; fi
+  check "$(http POST "/rest/v1/$table" "$pub" -H 'Content-Type: application/json' --data-binary "@$T/row.json")" 401 "data API: the public key cannot write"
+  code="$(curl -sS -o /dev/null -w '%{http_code}' "$URL/rest/v1/$table" 2>/dev/null)"; check "$code" 401 "data API: nothing without a key"
+
+  # 6. Auth: a user is made, signs in, uses the session, and is removed.
+  local mail="sb-selftest-$tag@example.com" pw; pw="Aa1-$(openssl rand -hex 12)"
+  check "$(http GET /auth/v1/health "$pub")" 200 "Auth answers"
+  printf '{"email":"%s","password":"%s","email_confirm":true}' "$mail" "$pw" > "$T/user.json"
+  code="$(http POST /auth/v1/admin/users "$sec" -H 'Content-Type: application/json' --data-binary "@$T/user.json")"; user_id="$(json_field id)"
+  check "$code" 200 "Auth: a user can be created"
+  printf '{"email":"%s","password":"%s"}' "$mail" "$pw" > "$T/login.json"
+  code="$(http POST '/auth/v1/token?grant_type=password' "$pub" -H 'Content-Type: application/json' --data-binary "@$T/login.json")"; token="$(json_field access_token)"
+  check "$code" 200 "Auth: the user can sign in with a password"
+  BEARER="$token"; code="$(http GET "/rest/v1/$table?select=id" "$pub")"; BEARER=""
+  check "$code" 200 "Auth: the session is accepted by the data API"
+  printf '{"email":"%s","password":"wrong-%s"}' "$mail" "$tag" > "$T/login.json"
+  check "$(http POST '/auth/v1/token?grant_type=password' "$pub" -H 'Content-Type: application/json' --data-binary "@$T/login.json")" 400 "Auth: a wrong password is refused"
+
+  # 7. Storage: a private file goes in and comes back unchanged.
+  openssl rand 4096 > "$T/hello.bin"
+  printf '{"name":"%s","public":false}' "$bucket" > "$T/bucket.json"
+  check "$(http POST /storage/v1/bucket "$sec" -H 'Content-Type: application/json' --data-binary "@$T/bucket.json")" 200 "Storage: a bucket can be created"
+  check "$(http POST "/storage/v1/object/$bucket/hello.bin" "$sec" -H 'Content-Type: application/octet-stream' --data-binary "@$T/hello.bin")" 200 "Storage: a file can be uploaded"
+  code="$(http GET "/storage/v1/object/$bucket/hello.bin" "$sec")"
+  if [ "$code" = 200 ] && [ "$(sha256 "$T/body")" = "$(sha256 "$T/hello.bin")" ]; then pass "Storage: the file comes back unchanged"; else fail "Storage: download ($code)"; fi
+  code="$(http GET "/storage/v1/object/$bucket/hello.bin" "$pub")"
+  if [ "$code" != 200 ]; then pass "Storage: a private file is refused without permission"; else fail "Storage: a private file was handed out"; fi
+
+  # 8. The rest.
+  # Realtime: a real WebSocket handshake through the gateway. 101 means the connection was accepted.
+  code="$(curl -sS --http1.1 --max-time 4 -o /dev/null -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H "Sec-WebSocket-Key: $(openssl rand -base64 16)" "$URL/realtime/v1/websocket?apikey=$pub&vsn=1.0.0" 2>/dev/null)"
+  check "$code" 101 "Realtime accepts a live connection"
+  code="$(curl -sS -o /dev/null -w '%{http_code}' "$URL/project/default" 2>/dev/null)"; check "$code" 401 "the dashboard asks for its password"
+  code="$(printf 'user = "%s:%s"\n' "$(get_env "$ENVF" DASHBOARD_USERNAME)" "$(get_env "$ENVF" DASHBOARD_PASSWORD)" | curl -sS -K - -o /dev/null -w '%{http_code}' "$URL/project/default" 2>/dev/null)"
+  check "$code" 200 "the dashboard opens with its password"
+  code="$(http GET /functions/v1/hello "$pub")"
+  if [ "$code" = 200 ]; then pass "Edge Functions answer"; else warn "Edge Functions do not answer ($code). They need the internet on their first start."; fi
+
+  # 9. Where the data is.
+  if uses_db_volume; then pass "database files: Docker volume ${CPN}_db-data"; else if [ -d "$PDIR/volumes/db/data" ]; then pass "database files: $PDIR/volumes/db/data"; else fail "database folder is missing"; fi; fi
+
+  done_exit
+  if [ $fails = 0 ]; then [ $quiet = 1 ] || say "${G}All tests passed.${N}"; return 0; fi
+  say "${R}$fails test(s) failed.${N}"; return 1
+}
+
+# ── Backup ───────────────────────────────────────────────────────────────────
+# A backup is a folder with everything a project needs to come back exactly:
+#   env                 passwords and keys (without them the data cannot be used)
+#   config.tar.gz       the project's Supabase files, with the exact program versions
+#   db/                 the whole Postgres database, as a physical copy
+#   db-config.tar.gz    the database's own key for encrypted columns, and its settings
+#   storage.tar.gz      every file in Storage
+#   MANIFEST, SHA256SUMS
+COUNTS_SQL="select 'users=' || (select count(*) from auth.users) || ' files=' || (select count(*) from storage.objects) || ' public_tables=' || (select count(*) from pg_tables where schemaname = 'public') || ' about_rows=' || coalesce((select sum(n_live_tup) from pg_stat_user_tables where schemaname = 'public'), 0)"
+counts() { sql -c "$COUNTS_SQL" 2>/dev/null; }
+
+cmd_backup() {
+  local name="" label="" encrypt=0 quiet=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --encrypt) encrypt=1 ;; --safety) label="safety" ;; --quiet) quiet=1 ;;
+    -*) die "Unknown option $1" ;; *) name="$1" ;;
+  esac; shift; done
+  load "$name"; need_docker
+  local root="$BACKUPS/$PNAME"; [ -n "$label" ] && root="$root/$label"
+  local stamp; stamp="$(now)"
+  [ -n "$stamp" ] || die "Cannot read the clock."
+  # It is built in a hidden folder and gets its name only when it is complete, so a half-made backup is never taken for a backup.
+  local final="$root/$stamp" dest="$root/.partial-$stamp" img mode f pid
+  ( umask 077; mkdir -p "$root" ) || die "Cannot write to $root"
+  chmod 700 "$BACKUPS" "$BACKUPS/$PNAME" "$root" 2>/dev/null
+
+  # One backup of a project at a time.
+  local lock="$BACKUPS/$PNAME/.lock"
+  if ! mkdir "$lock" 2>/dev/null; then
+    pid="$(cat "$lock/pid" 2>/dev/null)"
+    if [ -n "$pid" ] && [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null; then die "Another backup of \"$PNAME\" is running. Try again in a moment."; fi
+    rm_tree "$lock"; mkdir "$lock" || die "Cannot write to $BACKUPS/$PNAME"
+  fi
+  printf '%s\n' "$$" > "$lock/pid"
+  on_exit "rm_tree $(printf '%q' "$lock")"
+  for f in "$root"/.partial-*; do [ -e "$f" ] && rm_tree "$f"; done   # left by a backup that was interrupted
+  ( umask 077; mkdir -p "$dest/db" ) || die "Cannot write to $root"
+
+  img="$(pg_image)"; [ -n "$img" ] || die "Cannot find the Postgres image of \"$PNAME\"."
+  local slot="sb_backup_$$_${stamp//-/_}" work="/tmp/sb-backup-$stamp-$$"
+  on_exit "abandon_backup $(printf '%q' "$PNAME") $(printf '%q' "$dest")"
+  fail_backup() { die "Backup failed: $1. Nothing was kept of this attempt; earlier backups are untouched."; }
+  [ $quiet = 1 ] || say "Backing up \"$PNAME\" to $final ..."
+
+  if is_running; then
+    mode="online"
+    # A consistent copy of the running database, taken with Postgres's own backup interface
+    # (pg_backup_start / pg_backup_stop). Nothing is paused. A replication slot keeps the
+    # changes that are made meanwhile, and they are copied as well.
+    DC_EXTRA=(SB_DIR="$work")
+    { cat <<'SQL'; printf '\\o :countsfile\n%s;\n\\o /dev/null\n' "$COUNTS_SQL"; printf "select pg_drop_replication_slot(:'slot');\n"; } | dc exec -T -e SB_DIR db psql -U supabase_admin -d postgres -q -v ON_ERROR_STOP=1 -v "dir=$work" -v "slot=$slot" -f - >"$dest/.log" 2>&1 || { DC_EXTRA=(); fail_backup "the database copy ($(grep -m 1 -iE 'error|fatal' "$dest/.log"))"; }
+\o /dev/null
+\set labelfile :dir /backup_label
+\set countsfile :dir /counts
+\! for old in /tmp/sb-backup-*; do [ -d "$old" ] && rm -r "$old"; done; mkdir -m 700 "$SB_DIR"
+select pg_drop_replication_slot(slot_name) from pg_replication_slots where slot_name like 'sb\_backup%' and not active;
+select pg_create_physical_replication_slot(:'slot', true);
+select pg_backup_start('sb-backup', true);
+\! cd /var/lib/postgresql/data; T=$(ls /nix/store/*-gnutar-*/bin/tar 2>/dev/null | head -n 1); W=""; [ -n "$T" ] && W="--warning=no-file-changed --warning=no-file-removed"; ${T:-tar} $W --exclude='./pg_wal/*' --exclude='./pg_replslot/*' --exclude='./pg_dynshmem/*' --exclude='./pg_notify/*' --exclude='./pg_serial/*' --exclude='./pg_snapshots/*' --exclude='./pg_stat_tmp/*' --exclude='./pg_subtrans/*' --exclude='./postmaster.pid' --exclude='./postmaster.opts' --exclude='pgsql_tmp*' -czf "$SB_DIR/base.tar.gz" . 2>"$SB_DIR/tar.err"; rc=$?; [ -n "$T" ] && [ $rc = 1 ] && rc=0; echo $rc > "$SB_DIR/base.rc"
+\pset tuples_only on
+\pset format unaligned
+\o :labelfile
+select labelfile from pg_backup_stop(true);
+\o /dev/null
+\! cd /var/lib/postgresql/data/pg_wal; T=$(ls /nix/store/*-gnutar-*/bin/tar 2>/dev/null | head -n 1); W=""; [ -n "$T" ] && W="--warning=no-file-changed --warning=no-file-removed"; ${T:-tar} $W --exclude='./archive_status/*' -czf "$SB_DIR/pg_wal.tar.gz" . 2>>"$SB_DIR/tar.err"; rc=$?; [ -n "$T" ] && [ $rc = 1 ] && rc=0; echo $rc > "$SB_DIR/wal.rc"
+SQL
+    DC_EXTRA=()
+    # (GNU tar answers 1 when a file changed while it was read. That is expected, and it is what the saved changes repair.)
+    [ "$(dc exec -T db sh -c "cat $work/base.rc $work/wal.rc 2>/dev/null" | tr -d '\r' | tr '\n' ' ')" = "0 0 " ] || { dc exec -T db sh -c "tail -n 3 $work/tar.err"; fail_backup "copying the database files"; }
+    dc exec -T db sh -c "grep -q '^START WAL LOCATION' $work/backup_label" || fail_backup "the backup label"
+    docker cp "$(dc ps -q db):$work/." "$dest/db/" >/dev/null 2>>"$dest/.log" || fail_backup "copying the database out of Docker"
+    dc exec -T db rm -r "$work"
+    mv "$dest/db/counts" "$dest/.counts" 2>/dev/null
+    for f in base.rc wal.rc tar.err; do [ -e "$dest/db/$f" ] && rm "$dest/db/$f"; done
+    dc exec -T db tar -C /etc/postgresql-custom -czf - . > "$dest/db-config.tar.gz" 2>>"$dest/.log" || fail_backup "the database settings"
+  else
+    mode="offline"
+    [ -z "$(dc ps -q db 2>/dev/null)" ] || fail_backup "the database is up but does not answer. Stop the project first: ./sb stop $PNAME"
+    # The project is stopped, so its files are at rest and can be copied as they are.
+    local src="$PDIR/volumes/db/data"; uses_db_volume && src="${CPN}_db-data"
+    docker run --rm -v "$src:/data:ro" --entrypoint sh "$img" -c "$TAR_DATA" > "$dest/db/base.tar.gz" 2>"$dest/.log" || fail_backup "copying the database files"
+    docker run --rm -v "${CPN}_db-config:/data:ro" --entrypoint sh "$img" -c "$TAR_DATA" > "$dest/db-config.tar.gz" 2>>"$dest/.log" || fail_backup "the database settings"
+    : > "$dest/.counts"
+  fi
+  # A file that is uploaded or removed at this moment does not stop the backup.
+  docker run --rm -v "${CPN}_storage-data:/data:ro" --entrypoint sh "$img" -c "$TAR_DATA" > "$dest/storage.tar.gz" 2>>"$dest/.log" || fail_backup "the Storage files"
+  tar -C "$PDIR" --exclude './volumes/db/data' --exclude 'volumes/db/data' --exclude './volumes/db/data.*' --exclude './.env' --exclude './.env.*' --exclude './.start.log' --exclude './.sb-running' -czf "$dest/config.tar.gz" . 2>>"$dest/.log" || fail_backup "the project files"
+  ( umask 077; cp "$ENVF" "$dest/env" ) || fail_backup "the passwords and keys"
+
+  for f in db/base.tar.gz db-config.tar.gz storage.tar.gz config.tar.gz; do gzip -t "$dest/$f" 2>/dev/null || fail_backup "$f is damaged"; done
+  [ -s "$dest/db/base.tar.gz" ] || fail_backup "the database copy is empty"
+  {
+    printf 'project=%s\ntaken=%s\nmode=%s\nkit=%s\nsupabase=%s\npostgres_image=%s\n' "$PNAME" "$stamp" "$mode" "$KIT_VERSION" "$(get_env "$PDIR/.supabase-version" ref)" "$img"
+    printf 'db_in_docker_volume=%s\ncounts=%s\n' "$(uses_db_volume && printf yes || printf no)" "$(cat "$dest/.counts")"
+  } > "$dest/MANIFEST"
+  for f in .counts .log; do [ -e "$dest/$f" ] && rm "$dest/$f"; done
+  ( cd "$dest" && for f in env config.tar.gz db-config.tar.gz storage.tar.gz MANIFEST db/*; do printf '%s  %s\n' "$(sha256 "$f")" "$f"; done > SHA256SUMS ) && [ -s "$dest/SHA256SUMS" ] || fail_backup "the checksums"
+  chmod -R go-rwx "$dest"
+  mv "$dest" "$final" || fail_backup "the last step"
+  forget_exit
+  LAST_BACKUP="$final"
+
+  if [ $encrypt = 1 ]; then
+    [ -n "${SB_BACKUP_PASSFILE:-}" ] || [ -t 0 ] || die "A passphrase has to be typed, so run this in a terminal. The plain backup is at $final"
+    say "Choose a passphrase for this backup. Without it the backup cannot be opened."
+    local pass=() enc="$final.tar.enc"; [ -n "${SB_BACKUP_PASSFILE:-}" ] && pass=(-pass "file:$SB_BACKUP_PASSFILE")
+    if ( umask 077; tar -C "$root" -cf - "$stamp" | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt ${pass[@]+"${pass[@]}"} -out "$enc" ); then
+      rm_tree "$final"; LAST_BACKUP="$enc"
+    else
+      rm_tree "$enc"; die "Encryption failed. The plain backup is still at $final"
+    fi
+  fi
+
+  # Old backups go: the newest $KEEP stay (3 of the safety copies made before a restore).
+  # A backup that is being restored from at this moment is never removed.
+  local keep="$KEEP"; [ -n "$label" ] && keep=3
+  local all total drop old
+  all="$(cd "$root" && ls -1 | grep -E '^[0-9]{8}-[0-9]{6}(\.tar\.enc)?$' | sort)"
+  total="$(printf '%s\n' "$all" | grep -c .)"; drop=$((total - keep))
+  if [ "$drop" -gt 0 ]; then for old in $(printf '%s\n' "$all" | head -n "$drop"); do [ "$root/$old" = "${IN_USE:-}" ] || rm_tree "$root/$old"; done; fi
+  done_exit   # the lock
+
+  local size; size="$(du -sh "$LAST_BACKUP" 2>/dev/null | cut -f1)"
+  if [ $quiet = 1 ]; then say "$(date '+%Y-%m-%d %H:%M') $PNAME backed up ($size, $mode): $LAST_BACKUP"; else say "Done ($size, taken $mode): $LAST_BACKUP"; say "Prove that it can be restored: ./sb check-backup $PNAME"; fi
+}
+# What is left of a backup that did not finish: the half-made folder, and the slot that kept changes for it.
+abandon_backup() {
+  ( load "$1" 2>/dev/null && sql -c "select pg_drop_replication_slot(slot_name) from pg_replication_slots where slot_name like 'sb\\_backup%' and not active" >/dev/null 2>&1 )
+  rm_tree "$2"
+}
+
+cmd_backups() {
+  local list="${1:-$(list_projects)}" p d
+  for p in $list; do
+    step "$p"
+    [ -d "$BACKUPS/$p" ] || { say "  none yet"; continue; }
+    for d in $(cd "$BACKUPS/$p" && ls -1 | grep -E '^[0-9]{8}-[0-9]{6}' | sort -r); do printf '  %s  %s\n' "$d" "$(du -sh "$BACKUPS/$p/$d" | cut -f1)"; done
+    [ -d "$BACKUPS/$p/safety" ] && for d in $(cd "$BACKUPS/$p/safety" && ls -1 | sort -r); do printf '  safety/%s  %s   (made before a restore)\n' "$d" "$(du -sh "$BACKUPS/$p/safety/$d" | cut -f1)"; done
+  done
+  say "They are in $BACKUPS"
+}
+
+# Finds a backup: a path, a name such as 20261224-031500, or the newest one.
+find_backup() {
+  local project="$1" which="${2:-latest}"
+  if [ "$which" = latest ]; then which="$(cd "$BACKUPS/$project" 2>/dev/null && ls -1 | grep -E '^[0-9]{8}-[0-9]{6}(\.tar\.enc)?$' | sort | tail -n 1)"; [ -n "$which" ] || die "\"$project\" has no backups in $BACKUPS/$project"; fi
+  if [ -e "$which" ]; then SRC="$(cd "$(dirname "$which")" && pwd)/$(basename "$which")"; elif [ -e "$BACKUPS/$project/$which" ]; then SRC="$BACKUPS/$project/$which"; else die "No backup \"$which\". See: ./sb backups $project"; fi
+  IN_USE="$SRC"   # never removed while it is being restored from
+  UNPACKED=""
+  case "$SRC" in *.tar.enc)
+    ( umask 077; mkdir -p "$BACKUPS" ) || die "Cannot write to $BACKUPS"
+    UNPACKED="$(umask 077; mktemp -d "$BACKUPS/.open.XXXXXX")"
+    [ -n "$UNPACKED" ] && [ -d "$UNPACKED" ] || die "Cannot write to $BACKUPS"
+    # The opened copy holds passwords in plain text. It goes away however this command ends.
+    on_exit "rm_tree $(printf '%q' "$UNPACKED")"
+    say "This backup is encrypted."
+    [ -n "${SB_BACKUP_PASSFILE:-}" ] || [ -t 0 ] || die "Its passphrase has to be typed, so run this in a terminal."
+    local pass=(); [ -n "${SB_BACKUP_PASSFILE:-}" ] && pass=(-pass "file:$SB_BACKUP_PASSFILE")
+    openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 ${pass[@]+"${pass[@]}"} -in "$SRC" | tar -C "$UNPACKED" -xf - || die "Could not open it. Wrong passphrase?"
+    SRC="$UNPACKED/$(ls -1 "$UNPACKED" | head -n 1)" ;;
+  esac
+  [ -f "$SRC/MANIFEST" ] && [ -f "$SRC/env" ] && [ -f "$SRC/db/base.tar.gz" ] && [ -f "$SRC/config.tar.gz" ] || die "$SRC is not a complete backup."
+  [ -s "$SRC/SHA256SUMS" ] || die "$SRC has no checksums, so it cannot be trusted. Use another backup."
+  local line sum file
+  while read -r line; do
+    sum="${line%% *}"; file="${line#*  }"
+    [ "$(sha256 "$SRC/$file")" = "$sum" ] || die "The backup is damaged: $file does not match its checksum. Use another backup."
+  done < "$SRC/SHA256SUMS"
+}
+manifest() { grep "^$1=" "$SRC/MANIFEST" | cut -d= -f2-; }
+
+# Puts the backup in $SRC into the project folder $PDIR (which must not exist) and starts it.
+restore_into() {
+  local name="$1" same_ports="$2" img data
+  PDIR="$PROJECTS/$name"; ENVF="$PDIR/.env"
+  mkdir -p "$PDIR" && tar -C "$PDIR" -xzf "$SRC/config.tar.gz" || die "Could not unpack the project files."
+  ( umask 077; cp "$SRC/env" "$ENVF" ); chmod 600 "$ENVF"
+  if [ "$same_ports" = no ]; then pick_ports; apply_ports "$ENVF"; fi
+  set_env "$ENVF" COMPOSE_PROJECT_NAME "sb-$name"
+  load "$name"
+  img="$(manifest postgres_image)"
+  docker image inspect "$img" >/dev/null 2>&1 || { say "Downloading $img ..."; docker pull -q "$img" >/dev/null || die "Could not download $img"; }
+  local v
+  for v in db-config storage-data db-data; do
+    [ "$v" = db-data ] && ! uses_db_volume && continue
+    docker volume inspect "${CPN}_$v" >/dev/null 2>&1 && die "The Docker volume ${CPN}_$v already exists. Nothing was overwritten."
+    docker volume create --label "com.docker.compose.project=$CPN" --label "com.docker.compose.volume=$v" "${CPN}_$v" >/dev/null || die "Could not create a Docker volume."
+  done
+  if uses_db_volume; then data="${CPN}_db-data"; else data="$PDIR/volumes/db/data"; rm_tree "$data"; mkdir -p "$data"; [ "$OS" = Darwin ] && have tmutil && tmutil addexclusion "$data" 2>/dev/null; fi
+  say "Putting the database back ..."
+  docker run --rm -v "$data:/var/lib/postgresql/data" -v "${CPN}_db-config:/etc/postgresql-custom" -v "$SRC:/backup:ro" --entrypoint sh "$img" -c '
+    set -e
+    cd /var/lib/postgresql/data
+    [ -z "$(ls -A .)" ] || { echo "the database folder is not empty"; exit 1; }
+    tar -xzf /backup/db/base.tar.gz
+    if [ -f /backup/db/pg_wal.tar.gz ]; then
+      # A copy of a running database: the changes made while it was taken are replayed at the first start.
+      mkdir -p pg_wal && tar -xzf /backup/db/pg_wal.tar.gz -C pg_wal
+      cp /backup/db/backup_label backup_label
+    fi
+    chown -R postgres:postgres . 2>/dev/null || true
+    chmod 700 .
+    tar -xzf /backup/db-config.tar.gz -C /etc/postgresql-custom' || die "Could not put the database files back."
+  say "Putting the Storage files back ..."
+  docker run --rm -v "${CPN}_storage-data:/data" -v "$SRC:/backup:ro" --entrypoint tar "$img" -xzf /backup/storage.tar.gz -C /data || die "Could not put the Storage files back."
+  say "Starting ..."
+  dc up -d --wait --remove-orphans >"$PDIR/.start.log" 2>&1 || { tail -n 5 "$PDIR/.start.log"; die "The restored project did not start. Its files are in $PDIR"; }
+  : > "$PDIR/.sb-running"
+}
+
+# Compares what is in the database now with what the backup said it held.
+compare_counts() {
+  local want have_; want="$(manifest counts)"; have_="$(counts)"
+  [ -n "$want" ] || { say "  (this backup was taken while the project was stopped, so it has no numbers to compare)"; return 0; }
+  # The number of rows is an estimate that Postgres refreshes later, so only the exact numbers are compared.
+  if [ "${want% about_rows=*}" = "${have_% about_rows=*}" ]; then ok "the same as when the backup was taken: ${want% about_rows=*}"; return 0; fi
+  bad "differs. Backup: $want. Now: $have_. (If somebody signed up or uploaded a file in the very second of the backup, take a new backup and check that one.)"; return 1
+}
+
+cmd_restore() {
+  local name="" which="latest" safety=1 runtest=1
+  local args=()
+  while [ $# -gt 0 ]; do case "$1" in
+    --no-safety-backup) safety=0 ;; --no-test) runtest=0 ;;
+    -*) die "Unknown option $1" ;; *) args+=("$1") ;;
+  esac; shift; done
+  name="${args[0]:-}"; which="${args[1]:-latest}"
+  valid_name "$name" || die "Usage: ./sb restore <project> [backup]"
+  need_docker
+  find_backup "$name" "$which"
+  local taken; taken="$(manifest taken)"
+  step "Restore \"$name\" from the backup of $taken"
+  say "  holds: $(manifest counts)"
+  PDIR="$PROJECTS/$name"
+  local aside="" v
+  if [ -e "$PDIR" ]; then
+    say "  The project exists. Its present state is replaced by the backup."
+    if [ $safety = 1 ]; then
+      say "  Before that, the present state is saved as a safety backup, and the present folder is kept under another name."
+    else
+      say "  ${R}No safety backup is taken.${N} The present Storage files and the database's own key are deleted for good."
+      say "  Only the present project folder is kept under another name."
+    fi
+    confirm_typed "$name"
+    load "$name"
+    if [ $safety = 1 ]; then
+      if is_running || [ -z "$(dc ps -q db 2>/dev/null)" ]; then cmd_backup "$name" --safety --quiet; else die "The database is up but does not answer, so its state cannot be saved first. Stop it (./sb stop $name) and run the restore again."; fi
+    fi
+    # In this order, so that a step that fails leaves the project as complete as possible.
+    dc down --remove-orphans >/dev/null 2>"$PDIR/.start.log" || die "Could not stop \"$name\" ($(tail -n 1 "$PDIR/.start.log")). Nothing was changed."
+    aside="$PDIR.before-restore-$(now)"
+    mv "$PDIR" "$aside" || die "Could not move the present folder aside. Nothing was changed; start it again with: ./sb start $name"
+    for v in db-config storage-data db-data deno-cache; do
+      docker volume inspect "${CPN}_$v" >/dev/null 2>&1 || continue
+      docker volume rm "${CPN}_$v" >/dev/null 2>&1 || die "Could not remove the Docker volume ${CPN}_$v. The project folder is now at $aside; move it back to $PDIR to have the project as it was."
+    done
+  fi
+  restore_into "$name" yes
+  local result=0
+  compare_counts || result=1
+  if [ $runtest = 1 ]; then cmd_test "$name" --quiet || result=1; fi
+  [ $result = 0 ] || die "The project is restored and running, but a check failed. See above."
+  step "\"$name\" is restored to its state of $taken and passed its tests."
+  [ -n "$aside" ] && say "The folder from before the restore is kept at $aside. Delete it when you are sure: ./sb forget-old $name"
+  return 0
+}
+
+# Removes a temporary project completely, whatever state it is in.
+remove_temp_project() {
+  local v
+  case "$1" in check-*) ;; *) return 0 ;; esac
+  [ -f "$PROJECTS/$1/.env" ] && ( load "$1" 2>/dev/null && dc down -v --remove-orphans >/dev/null 2>&1 )
+  for v in db-config storage-data db-data deno-cache; do docker volume rm "sb-$1_$v" >/dev/null 2>&1; done
+  rm_tree "$PROJECTS/$1"
+}
+
+# Proves that a backup can be restored: brings it up as a separate, temporary
+# project on other ports, tests it, compares it, and removes it again.
+cmd_check_backup() {
+  local name="${1:-}" which="${2:-latest}"
+  valid_name "$name" || die "Usage: ./sb check-backup <project> [backup]"
+  need_docker
+  find_backup "$name" "$which"
+  local tmp result=0; tmp="check-$(openssl rand -hex 3)"
+  step "Checking the backup of \"$name\" from $(manifest taken) by restoring it as the temporary project \"$tmp\""
+  on_exit "remove_temp_project $tmp"
+  restore_into "$tmp" no
+  compare_counts || result=1
+  cmd_test "$tmp" --quiet || result=1
+  done_exit
+  [ $result = 0 ] || die "This backup did NOT pass. Do not rely on it."
+  step "This backup can be restored: the database came back with the same contents and passed all tests."
+}
+
+cmd_forget_old() {
+  load "${1:-}"
+  local d found=0
+  for d in "$PDIR".before-restore-*; do [ -e "$d" ] || continue; found=1; say "  $d  ($(du -sh "$d" 2>/dev/null | cut -f1))"; done
+  [ $found = 1 ] || { say "Nothing to remove."; return 0; }
+  say "These folders hold the state of \"$PNAME\" from before a restore."
+  confirm_typed "delete"
+  for d in "$PDIR".before-restore-*; do [ -e "$d" ] && rm_tree "$d"; done
+  say "Removed."
+}
+
+cmd_destroy() {
+  local name="" keep_backup=1
+  while [ $# -gt 0 ]; do case "$1" in --no-backup) keep_backup=0 ;; *) name="$1" ;; esac; shift; done
+  load "$name"; need_docker
+  step "Remove the project \"$PNAME\" and all of its data from this computer"
+  [ $keep_backup = 1 ] && say "  A last backup is taken first. Backups in $BACKUPS/$PNAME stay."
+  confirm_typed "$PNAME"
+  [ $keep_backup = 1 ] && cmd_backup "$PNAME" --quiet
+  dc down -v --remove-orphans >/dev/null 2>&1
+  rm_tree "$PDIR"
+  say "\"$PNAME\" is removed."
+}
+
+# ── Migrations and data from Supabase Cloud ──────────────────────────────────
+need_cli() { have supabase || die "The Supabase CLI is missing. Run: ./sb install"; }
+# The address never carries the password. It travels in the environment, so it does not show in the list of running programs.
+local_db_url() { printf 'postgresql://postgres.%s@127.0.0.1:%s/postgres' "$TENANT" "$DB_PORT"; }
+cli() { DO_NOT_TRACK=1 SUPABASE_TELEMETRY_DISABLED=1 supabase "$@" </dev/null; }
+
+# Applies the migrations of a website's supabase/migrations folder to a LOCAL project.
+# The address is always this computer, so it cannot reach a cloud project by mistake.
+cmd_migrate() {
+  local name="" site="" dry=0
+  while [ $# -gt 0 ]; do case "$1" in --dry-run) dry=1 ;; -*) die "Unknown option $1" ;; *) if [ -z "$name" ]; then name="$1"; else site="$1"; fi ;; esac; shift; done
+  load "$name"; need_cli; need_docker
+  [ -d "$site/supabase/migrations" ] || die "Usage: ./sb migrate <project> <website folder> [--dry-run]. The folder needs supabase/migrations inside."
+  site="$(cd "$site" && pwd)"
+  is_running || die "Start the project first: ./sb start $PNAME"
+  local pw; pw="$(get_env "$ENVF" POSTGRES_PASSWORD)"
+  step "Migrations of $site for the local project \"$PNAME\""
+  local out; out="$(new_tmp)"
+  push() { PGPASSWORD="$pw" cli db push --remote="$(local_db_url)" --workdir "$site" "$@" >"$out/log" 2>&1; local rc=$?; grep -vE '^\{|without TLS|^Target:|DRY RUN' "$out/log"; return $rc; }
+  explain() {
+    if grep -q 'DbPushMissingLocalError' "$out/log"; then
+      say "\"$PNAME\" already holds migrations that are not in this folder. A Supabase project keeps one history of"
+      say "migrations, so it belongs to one migrations folder. If two websites share this database, apply the files"
+      say "of the second one with: ./sb sql $PNAME <file.sql>"
+    else sed -n 's/.*"message":"\([^"]*\)".*/\1/p' "$out/log" | head -n 1; fi
+  }
+  if ! push --dry-run; then explain; rm_tree "$out"; die "Nothing was changed."; fi
+  if grep -q '"upToDate":true' "$out/log"; then say "Nothing to apply: \"$PNAME\" is up to date."; rm_tree "$out"; return 0; fi
+  if [ $dry = 1 ]; then rm_tree "$out"; return 0; fi
+  say "They change the database of \"$PNAME\". Its present state is saved first."
+  confirm_typed "$PNAME"
+  cmd_backup "$PNAME" --safety --quiet
+  if push --yes; then say "Applied."; rm_tree "$out"; else explain; rm_tree "$out"; die "A migration failed. The state from before is the newest safety backup: ./sb backups $PNAME"; fi
+}
+
+# Runs one SQL file against a LOCAL project and stops at the first error. For databases that are not kept by one migrations folder.
+cmd_sql() {
+  local name="${1:-}" file="${2:-}"
+  load "$name"; need_docker
+  [ -f "$file" ] || die "Usage: ./sb sql <project> <file.sql>"
+  is_running || die "Start the project first: ./sb start $PNAME"
+  # A file that opens and closes its own transaction is run as it is. Any other file is wrapped in one.
+  if grep -qiE '^[[:space:]]*(begin|start transaction)[[:space:]]*;' "$file"; then
+    dc exec -T db psql -U postgres -d postgres -v ON_ERROR_STOP=1 -q -f - < "$file" || die "$file stopped at its first error. What its own transaction had not committed was rolled back."
+  else
+    dc exec -T db psql -U postgres -d postgres -v ON_ERROR_STOP=1 --single-transaction -q -f - < "$file" || die "$file failed and was rolled back. Nothing of it was applied."
+  fi
+  say "Applied: $file"
+}
+
+# Copies the database of a Supabase Cloud project into a LOCAL project, the way the
+# official guide describes. It only reads from the cloud. Files in Storage are not copied.
+cmd_import_cloud() {
+  local name="${1:-}" remote="" work rest cred user rpw clean
+  load "$name"; need_cli; need_docker; have psql || die "psql is missing. On a Mac: brew install libpq && brew link --force libpq"
+  is_running || die "Start the project first: ./sb start $PNAME"
+  step "Copy a Supabase Cloud database into the local project \"$PNAME\""
+  say "  The cloud project is only read. Nothing in it is changed."
+  say "  \"$PNAME\" should be a new, empty project. Its present state is saved first."
+  say "  In the Supabase dashboard press Connect and copy the \"Session pooler\" connection string, with your database password in it."
+  if [ -n "${SB_REMOTE_DB_URL:-}" ]; then remote="$SB_REMOTE_DB_URL"; else
+    [ -r /dev/tty ] || die "Run this in a terminal."
+    printf 'Paste the connection string (it is not shown): ' > /dev/tty; stty -echo < /dev/tty; read -r remote < /dev/tty; stty echo < /dev/tty; printf '\n' > /dev/tty
+  fi
+  case "$remote" in postgres://*@*|postgresql://*@*) ;; *) die "That is not a connection string." ;; esac
+  rest="${remote#*://}"; cred="${rest%@*}"; user="${cred%%:*}"
+  [ "$cred" != "$user" ] || die "The connection string has no password in it. Replace [YOUR-PASSWORD] with your database password."
+  rpw="${cred#*:}"; rpw="$(printf '%b' "${rpw//%/\\x}")"
+  clean="${remote%%://*}://$user@${rest##*@}"; remote=""
+  case "$clean" in *"@127.0.0.1:$DB_PORT/"*|*"@localhost:$DB_PORT/"*) die "That is the address of \"$PNAME\" itself." ;; esac
+  confirm_typed "$PNAME"
+  cmd_backup "$PNAME" --safety --quiet
+  work="$(umask 077; mktemp -d "$SB_HOME/.import.XXXXXX")"
+  on_exit "rm_tree $(printf '%q' "$work")"
+  say "Reading roles, structure and data ..."
+  PGPASSWORD="$rpw" cli db dump --remote="$clean" -f "$work/roles.sql" --role-only >/dev/null 2>"$work/err" || die "Could not read the roles: $(tail -n 2 "$work/err")"
+  PGPASSWORD="$rpw" cli db dump --remote="$clean" -f "$work/schema.sql" >/dev/null 2>"$work/err" || die "Could not read the structure: $(tail -n 2 "$work/err")"
+  PGPASSWORD="$rpw" cli db dump --remote="$clean" -f "$work/data.sql" --use-copy --data-only -x storage.buckets_vectors -x storage.vector_indexes -x storage.buckets_analytics >/dev/null 2>"$work/err" || die "Could not read the data: $(tail -n 2 "$work/err")"
+  rpw=""
+  cat > "$work/privileges.sql" <<'SQL'
+alter default privileges for role postgres in schema public revoke all on tables from anon, authenticated, service_role;
+alter default privileges for role postgres in schema public revoke all on sequences from anon, authenticated, service_role;
+alter default privileges for role postgres in schema public revoke all on functions from anon, authenticated, service_role;
+SQL
+  say "Writing them into \"$PNAME\" (all or nothing) ..."
+  PGPASSWORD="$(get_env "$ENVF" POSTGRES_PASSWORD)" psql --single-transaction --variable ON_ERROR_STOP=1 --quiet \
+    --file "$work/privileges.sql" --file "$work/roles.sql" --file "$work/schema.sql" --command 'SET session_replication_role = replica' --file "$work/data.sql" \
+    --dbname "$(local_db_url)" >/dev/null 2>"$work/err" || { grep -m 3 -iE 'error|fatal' "$work/err"; die "The import stopped and was rolled back: \"$PNAME\" is as before. The official guide lists the usual causes: supabase.com/docs/guides/self-hosting/restore-from-platform"; }
+  done_exit
+  sql -c "notify pgrst, 'reload schema'" >/dev/null 2>&1
+  step "Imported. Now in \"$PNAME\": $(counts)"
+  say "Not copied: files in Storage, Edge Functions, sign-in providers, email settings, cron jobs, vault secrets,"
+  say "and rules or triggers you added to the auth and storage tables. The official guide has a step for each."
+  say "Users keep their passwords. The keys of \"$PNAME\" differ from the cloud project's: ./sb keys $PNAME"
+}
+
+# Updates a project to the newest release of the official setup, with Supabase's own update script.
+cmd_update() {
+  load "${1:-}"; shift; need_docker
+  [ -f "$PDIR/update.sh" ] || die "This project has no update script."
+  local was=0 before; is_running && was=1
+  before="$(get_env "$PDIR/.supabase-version" ref)"
+  step "Update \"$PNAME\" (now at $before)"
+  say "A backup is taken first."
+  cmd_backup "$PNAME" --quiet
+  ( cd "$PDIR" && sh update.sh "$@" ) || die "The update did not finish. The backup from a moment ago restores the state before: ./sb restore $PNAME"
+  say ""
+  say "Note: COMPOSE_PROJECT_NAME, SB_DB_PORT and SB_POOLER_TX_PORT belong to this kit. Keep them in the .env file."
+  if [ "$(get_env "$PDIR/.supabase-version" ref)" = "$before" ]; then say "\"$PNAME\" stays at $before."; return 0; fi
+  if grep -lE '^(<<<<<<<|>>>>>>>) ' "$PDIR"/docker-compose*.yml >/dev/null 2>&1; then die "Supabase's script left conflicts in the project files. Resolve them as it describes, then: ./sb start $PNAME"; fi
+  say "Downloading the new programs ..."
+  dc pull -q || die "Download failed. Try again later: ./sb pull $PNAME, then ./sb start $PNAME"
+  if [ $was = 1 ]; then cmd_start "$PNAME" && cmd_test "$PNAME"; else say "Updated to $(get_env "$PDIR/.supabase-version" ref). Start it with: ./sb start $PNAME"; fi
+}
+
+# ── Looking at the computer and at your projects (read only) ─────────────────
+cmd_doctor() {
+  step "This computer"
+  local mem="" disk cpus vault
+  if [ "$OS" = Darwin ]; then
+    say "  macOS $(sw_vers -productVersion 2>/dev/null), $(uname -m), $(sysctl -n machdep.cpu.brand_string 2>/dev/null)"
+    mem=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )); cpus="$(sysctl -n hw.ncpu 2>/dev/null)"
+  else
+    say "  $(uname -sr), $(uname -m)"
+    mem=$(( $(awk '/MemTotal/ { print $2 }' /proc/meminfo 2>/dev/null || echo 0) / 1048576 )); cpus="$(getconf _NPROCESSORS_ONLN 2>/dev/null)"
+  fi
+  local at="$SB_HOME"; while [ ! -d "$at" ]; do at="$(dirname "$at")"; done
+  disk="$(df -k "$at" 2>/dev/null | awk 'NR == 2 { print int($4 / 1048576) }')"; disk="${disk:-0}"
+  if [ "$mem" -ge 15 ]; then ok "memory: $mem GB, $cpus processor cores"; elif [ "$mem" -ge 8 ]; then warn "memory: $mem GB. Enough for one project next to your other work; a project needs about 1.5 GB when idle."; else bad "memory: $mem GB is too little"; fi
+  if [ "$disk" -ge 40 ]; then ok "free disk space: $disk GB"; else warn "free disk space: $disk GB. The programs need about 10 GB, plus your data and backups."; fi
+  case "$SB_HOME" in */Desktop/*|*/Documents/*|*"Mobile Documents"*|*/Dropbox/*|*"Google Drive"*|*/OneDrive/*) bad "this folder is inside a synced place ($SB_HOME). A database must not be synced by iCloud or Dropbox. Move the kit, for example to ~/supabase-local" ;; *) ok "kit folder: $SB_HOME" ;; esac
+  if [ "$OS" = Darwin ]; then case "$(fdesetup status 2>/dev/null)" in *"is On"*) vault=1 ;; *) vault=0 ;; esac; if [ $vault = 1 ]; then ok "FileVault disk encryption is on"; else warn "FileVault is off. Turn it on, so that databases and backups are encrypted when the Mac is lost."; fi; fi
+
+  step "Programs"
+  if have docker; then
+    if docker_ready; then
+      ok "Docker $(docker version --format '{{.Server.Version}}' 2>/dev/null) is running"
+      local dmem=$(( $(docker info --format '{{.MemTotal}}' 2>/dev/null || echo 0) / 1073741824 ))
+      if [ "$dmem" -ge 6 ]; then ok "Docker may use $dmem GB of memory"; else warn "Docker may use only $dmem GB of memory. Give it 6 GB or more: Docker Desktop, Settings, Resources."; fi
+      docker compose version >/dev/null 2>&1 && ok "docker compose $(docker compose version --short 2>/dev/null)" || bad "docker compose is missing"
+    else warn "Docker is installed but not running"; fi
+  else bad "Docker is not installed (./sb install)"; fi
+  local t; for t in git openssl curl; do have "$t" && ok "$t" || bad "$t is missing"; done
+  have supabase && ok "Supabase CLI $(supabase --version 2>/dev/null | head -n 1)" || warn "Supabase CLI is not installed. It is needed for migrations and for copying from the cloud (./sb install)."
+  have psql && ok "psql $(psql --version | awk '{ print $3 }')" || warn "psql is not installed. It is needed for copying from the cloud, and makes the tests more complete (brew install libpq)."
+  [ "$OS" = Darwin ] && { have brew && ok "Homebrew" || warn "Homebrew is not installed. ./sb install uses it."; }
+
+  step "Ports"
+  local p who
+  for p in 8000 5432 6543; do
+    who="$(grep -lsE "^(API_GW_HTTP_PORT|SB_DB_PORT|SB_POOLER_TX_PORT)=$p\$" "$PROJECTS"/*/.env 2>/dev/null | head -n 1)"
+    if [ -n "$who" ]; then ok "$p belongs to the project $(basename "$(dirname "$who")")"; elif port_busy "$p"; then warn "$p is used by another program. A new project takes the next free one."; else ok "$p is free"; fi
+  done
+
+  step "Projects"
+  local list; list="$(list_projects)"
+  if [ -z "$list" ]; then say "  none yet"; else
+    for p in $list; do
+      load "$p"
+      local state="stopped" last
+      docker_ready && [ -n "$(dc ps -q 2>/dev/null)" ] && state="running"
+      last="$(cd "$BACKUPS/$p" 2>/dev/null && ls -1 | grep -E '^[0-9]{8}-[0-9]{6}' | sort | tail -n 1)"
+      say "  $p: $state, $URL, last backup: ${last:-never}"
+      [ "$(ls -l "$ENVF" | cut -c5-10)" = "------" ] || bad "$ENVF can be read by other users of this computer. Fix: chmod 600 \"$ENVF\""
+    done
+  fi
+  if [ "$OS" = Darwin ]; then
+    step "Starting by itself"
+    [ -f "$HOME/Library/LaunchAgents/local.supabase.start.plist" ] && ok "projects start when you log in" || say "  off (./sb autostart on)"
+    [ -f "$HOME/Library/LaunchAgents/local.supabase.backup.plist" ] && ok "a backup is taken every day" || say "  no daily backup (./sb autostart on)"
+  fi
+}
+
+# Lists which of your website projects use Supabase, and which cloud project each one
+# points to. It prints names of settings and project addresses, never a key or password.
+cmd_inventory() {
+  local root="${1:-}"; [ -d "$root" ] || die "Usage: ./sb inventory <folder that holds your website projects>"
+  root="$(cd "$root" && pwd)"
+  local out; out="$(new_tmp)"; : > "$out/rows"
+  local f dir site ref names host mig
+  find "$root" -mindepth 1 -maxdepth 4 \( -name node_modules -o -name .git -o -name .next -o -name dist -o -name build -o -name .vercel -o -path "$PROJECTS" -o -path "$BACKUPS" \) -prune -o -type f \( -name '.env' -o -name '.env.*' \) -print 2>/dev/null | grep -vE '\.(example|sample|template|dist)$' | sort > "$out/files"
+  while read -r f; do
+    grep -qiE '^[[:space:]]*(export[[:space:]]+)?[A-Z0-9_]*(SUPABASE|DATABASE_URL|POSTGRES)[A-Z0-9_]*=' "$f" 2>/dev/null || continue
+    dir="$(dirname "$f")"; site="${dir#"$root"/}"; [ "$dir" = "$root" ] && site="."
+    names="$(grep -oiE '^[[:space:]]*(export[[:space:]]+)?[A-Z0-9_]*(SUPABASE|DATABASE_URL|POSTGRES)[A-Z0-9_]*=' "$f" | sed -e 's/^[[:space:]]*//' -e 's/^export[[:space:]]*//' -e 's/=$//' | sort -u | tr '\n' ' ')"
+    # Only the host name is taken from an address. Whatever stands before an @ (a password) is cut off first.
+    host="$(grep -iE '^[[:space:]]*(export[[:space:]]+)?[A-Z0-9_]*(SUPABASE[A-Z0-9_]*URL|DATABASE_URL|POSTGRES[A-Z0-9_]*URL)[A-Z0-9_]*=' "$f" | sed -e 's/^[^=]*=//' -e 's/^["'"'"']//' -e 's#^[a-z]*://##' -e 's/^.*@//' -e 's#[/:?"'"'"'].*$##' | grep -E '^([A-Za-z0-9-]+\.)+[A-Za-z0-9-]+$|^localhost$' | sort -u | tr '\n' ' ')"
+    ref="$(printf '%s' "$host" | tr ' ' '\n' | sed -n -e 's/^db\.\([a-z0-9]\{20\}\)\.supabase\.co$/\1/p' -e 's/^\([a-z0-9]\{20\}\)\.supabase\.co$/\1/p' | sort -u | tr '\n' ' ')"
+    [ -n "$ref" ] || ref="$(printf '%s' "$host" | tr ' ' '\n' | grep -E 'localhost|127\.0\.0\.1' | head -n 1)"
+    [ -n "$ref" ] || ref="${host:-unknown}"
+    printf '%s\t%s\t%s\t%s\n' "$(printf '%s' "$ref" | sed 's/ *$//')" "$site" "$(basename "$f")" "$names" >> "$out/rows"
+  done < "$out/files"
+  step "Website projects under $root that use Supabase"
+  if [ ! -s "$out/rows" ]; then say "  none found (looked for .env files up to four folders deep)"; rm_tree "$out"; return 0; fi
+  cut -f1 "$out/rows" | sort -u | while read -r ref; do
+    case "$ref" in *localhost*|*127.0.0.1*) step "On this computer ($ref)" ;; unknown) step "Address not found in the file" ;; *.*) step "Other address: $ref" ;; *) step "Supabase Cloud project $ref" ;; esac
+    awk -F '\t' -v r="$ref" '$1 == r { printf "  %s  (%s)\n      settings: %s\n", $2, $3, $4 }' "$out/rows"
+  done
+  step "Summary"
+  say "  Website folders that use Supabase: $(cut -f2 "$out/rows" | sort -u | grep -c .)"
+  say "  Supabase Cloud projects they point to: $(cut -f1 "$out/rows" | tr ' ' '\n' | grep -E '^[a-z0-9]{20}$' | sort -u | grep -c .)"
+  for dir in $(cut -f2 "$out/rows" | sort -u); do
+    mig="$(ls -1 "$root/$dir/supabase/migrations" 2>/dev/null | grep -c '\.sql$')"
+    [ "$mig" -gt 0 ] && say "  $dir has $mig migrations (./sb migrate <project> \"$root/$dir\")"
+  done
+  say "Websites that share a cloud project belong to the same local project. Nothing was changed."
+  rm_tree "$out"
+}
+
+# ── macOS: install the programs, start at login, daily backup ────────────────
+cmd_install() {
+  [ "$OS" = Darwin ] || die "./sb install is for macOS. On Linux install Docker Engine, the Supabase CLI and psql with your package manager."
+  have brew || die "Homebrew is needed first. Install it from https://brew.sh and run this again."
+  step "This will install what is missing: Docker Desktop, the Supabase CLI, psql"
+  confirm_typed "install"
+  have docker || brew install --cask docker || die "Could not install Docker Desktop."
+  have supabase || brew install supabase/tap/supabase || die "Could not install the Supabase CLI."
+  have psql || { brew install libpq && brew link --force libpq; } || warn "Could not install psql."
+  say "Done. Open Docker Desktop once and accept its terms. Then: ./sb doctor"
+}
+
+plist() { # label, then the program arguments; extra keys come on standard input
+  local label="$1"; shift; local a
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n'
+  printf '  <key>Label</key><string>%s</string>\n  <key>ProgramArguments</key>\n  <array>\n' "$label"
+  for a in "$@"; do printf '    <string>%s</string>\n' "$(printf '%s' "$a" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"; done
+  printf '  </array>\n  <key>EnvironmentVariables</key>\n  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>'
+  # Folders and limits you chose in the terminal also hold for the jobs that run by themselves.
+  local k; for k in SB_HOME SB_BACKUPS SB_KEEP; do if [ -n "${!k:-}" ]; then printf '<key>%s</key><string>%s</string>' "$k" "$(printf '%s' "${!k}" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"; fi; done
+  printf '</dict>\n'
+  printf '  <key>StandardOutPath</key><string>%s/%s.log</string>\n  <key>StandardErrorPath</key><string>%s/%s.log</string>\n' "$LOGS" "$label" "$LOGS" "$label"
+  cat
+  printf '</dict>\n</plist>\n'
+}
+write_plists() { # folder to write into
+  mkdir -p "$1" "$LOGS"
+  printf '  <key>RunAtLoad</key><true/>\n' | plist local.supabase.start /bin/bash "$KIT/sb" start-all > "$1/local.supabase.start.plist"
+  printf '  <key>StartCalendarInterval</key>\n  <dict><key>Hour</key><integer>%s</integer><key>Minute</key><integer>%s</integer></dict>\n' "${SB_BACKUP_HOUR:-12}" "${SB_BACKUP_MINUTE:-40}" | plist local.supabase.backup /bin/bash "$KIT/sb" backup-all > "$1/local.supabase.backup.plist"
+}
+cmd_autostart() {
+  local action="${1:-status}" agents="$HOME/Library/LaunchAgents" l
+  if [ "$action" = print ]; then write_plists "${2:?folder}"; return 0; fi
+  [ "$OS" = Darwin ] || die "This is for macOS."
+  case "$action" in
+    on)
+      write_plists "$agents"
+      for l in local.supabase.start local.supabase.backup; do
+        launchctl bootout "gui/$(id -u)/$l" 2>/dev/null && sleep 2
+        launchctl bootstrap "gui/$(id -u)" "$agents/$l.plist" 2>/dev/null || launchctl load -w "$agents/$l.plist" || die "macOS did not accept $l."
+      done
+      say "On. When you log in, Docker and the projects that were running come back."
+      say "A backup of every running project is taken each day at ${SB_BACKUP_HOUR:-12}:${SB_BACKUP_MINUTE:-40}, or when the Mac wakes up after that time."
+      say "Logs: $LOGS" ;;
+    off)
+      for l in local.supabase.start local.supabase.backup; do launchctl bootout "gui/$(id -u)/$l" 2>/dev/null || launchctl unload -w "$agents/$l.plist" 2>/dev/null; rm -f "$agents/$l.plist"; done
+      say "Off. Nothing starts or backs up by itself any more." ;;
+    status) for l in local.supabase.start local.supabase.backup; do if launchctl print "gui/$(id -u)/$l" >/dev/null 2>&1; then ok "$l is active"; else say "  $l is off"; fi; done ;;
+    *) die "Usage: ./sb autostart on|off|status" ;;
+  esac
+}
+cmd_start_all() {
+  need_docker
+  local p; for p in $(list_projects); do [ -f "$PROJECTS/$p/.sb-running" ] && ( CLEANUP=(); guard; cmd_start "$p" ) ; done
+  return 0
+}
+cmd_backup_all() {
+  docker_ready || { say "$(date '+%Y-%m-%d %H:%M') Docker is not running, so nothing was backed up."; return 0; }
+  local p failed=0
+  for p in $(list_projects); do
+    ( CLEANUP=(); guard; load "$p"; [ -n "$(dc ps -q db 2>/dev/null)" ] || exit 0; cmd_backup "$p" --quiet ) || { failed=1; [ "$OS" = Darwin ] && osascript -e "display notification \"The backup of $p failed. Run: ./sb backup $p\" with title \"Supabase on this Mac\"" 2>/dev/null; }
+  done
+  return $failed
+}
+
+cmd_help() {
+  cat <<EOF
+supabase-local $KIT_VERSION: self-hosted Supabase on this computer (official setup $UPSTREAM_TAG)
+
+  Look first, change nothing
+    ./sb doctor                      this computer, Docker, ports, your projects
+    ./sb inventory <folder>          which of your websites use which Supabase project
+
+  Set up
+    ./sb install                     macOS: Docker Desktop, Supabase CLI, psql (asks first)
+    ./sb new <project>               a new Supabase project with its own passwords and keys
+    ./sb autostart on|off|status     macOS: start at login, and a backup every day
+
+  Every day
+    ./sb start <project>             ./sb stop <project>
+    ./sb status [project]            ./sb logs <project> [service]
+    ./sb test <project>              real tests: database, sign-in, files, API, ports
+    ./sb keys <project> [--secrets]  address and keys for your websites
+    ./sb psql <project>              a database prompt
+
+  Backup and recovery
+    ./sb backup <project> [--encrypt]      everything: database, files, keys, settings
+    ./sb backups [project]                 list them
+    ./sb check-backup <project> [backup]   prove a backup by restoring it beside the real one
+    ./sb restore <project> [backup]        bring a project back (asks first, saves the present state)
+    ./sb forget-old <project>              delete what a restore kept aside
+    ./sb destroy <project>                 remove a project (asks first, takes a last backup)
+
+  Keep it current
+    ./sb update <project>                  newest Supabase release, with a backup before and tests after
+
+  Database changes and cloud data
+    ./sb migrate <project> <website folder> [--dry-run]   apply supabase/migrations locally
+    ./sb sql <project> <file.sql>          run one SQL file locally
+    ./sb import-cloud <project>            copy a Supabase Cloud database into a local project
+
+Folders:  projects in $PROJECTS
+          backups in  $BACKUPS
+EOF
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+ASSUME_YES=0
+ARGS=()
+for a in "$@"; do if [ "$a" = "--yes" ]; then ASSUME_YES=1; else ARGS+=("$a"); fi; done
+set -- ${ARGS[@]+"${ARGS[@]}"}
+cmd="${1:-help}"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  help|-h|--help) cmd_help ;;
+  doctor) cmd_doctor ;; inventory) cmd_inventory "$@" ;; install) cmd_install ;;
+  new) cmd_new "$@" ;; start) cmd_start "$@" ;; stop) cmd_stop "$@" ;; status) cmd_status "$@" ;;
+  logs) cmd_logs "$@" ;; pull) cmd_pull "$@" ;; psql) cmd_psql "$@" ;; compose) cmd_compose "$@" ;;
+  keys) cmd_keys "$@" ;; test) cmd_test "$@" ;;
+  backup) cmd_backup "$@" ;; backups) cmd_backups "$@" ;; check-backup) cmd_check_backup "$@" ;;
+  restore) cmd_restore "$@" ;; forget-old) cmd_forget_old "$@" ;; destroy) cmd_destroy "$@" ;;
+  update) cmd_update "$@" ;; migrate) cmd_migrate "$@" ;; sql) cmd_sql "$@" ;; import-cloud) cmd_import_cloud "$@" ;;
+  autostart) cmd_autostart "$@" ;; start-all) cmd_start_all ;; backup-all) cmd_backup_all ;;
+  *) die "Unknown command \"$cmd\". See: ./sb help" ;;
+esac

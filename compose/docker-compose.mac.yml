@@ -1,0 +1,47 @@
+# Added by the supabase-local kit on top of the official docker-compose.yml.
+#
+# 1. Ports are opened on this computer only (127.0.0.1). The official file opens
+#    them to the whole network, which is wrong for a laptop on shared Wi-Fi.
+# 2. Container names are left to Docker, so that more than one project can run
+#    at the same time. Services still find each other by their service names.
+# 3. Storage files go into a Docker volume. The official guide asks for this on
+#    macOS, where a shared folder lacks what Storage needs (extended attributes).
+#    `sb backup` copies the files out into a normal folder on the Mac.
+services:
+  studio:
+    container_name: !reset null
+  api-gw:
+    container_name: !reset null
+    ports: !override
+      - "127.0.0.1:${API_GW_HTTP_PORT:-8000}:8000/tcp"
+  auth:
+    container_name: !reset null
+  rest:
+    container_name: !reset null
+  realtime:
+    container_name: !reset null
+  storage:
+    container_name: !reset null
+    volumes:
+      - storage-data:/var/lib/storage
+  imgproxy:
+    container_name: !reset null
+    volumes:
+      - storage-data:/var/lib/storage
+  meta:
+    container_name: !reset null
+  functions:
+    container_name: !reset null
+  db:
+    container_name: !reset null
+    # The first start creates the database. On a Mac that can take longer than the official 50 seconds.
+    healthcheck:
+      start_period: 120s
+  supavisor:
+    container_name: !reset null
+    ports: !override
+      - "127.0.0.1:${SB_DB_PORT:-5432}:5432"
+      - "127.0.0.1:${SB_POOLER_TX_PORT:-6543}:6543"
+
+volumes:
+  storage-data:

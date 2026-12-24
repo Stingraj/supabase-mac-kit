@@ -1,0 +1,10 @@
+# Passwords, keys, databases and backups stay on the Mac.
+/projects/
+/backups/
+/logs/
+/.cache/
+/.import.*
+.env
+.env.*
+*.tar.enc
+.DS_Store

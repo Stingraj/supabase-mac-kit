@@ -1,0 +1,10 @@
+# Optional (sb new <name> --db-in-docker-volume): keeps the Postgres files in a
+# Docker volume instead of the folder volumes/db/data. Use it only if Postgres
+# does not start with the folder on your Mac. `sb backup` works the same way.
+services:
+  db:
+    volumes:
+      - db-data:/var/lib/postgresql/data
+
+volumes:
+  db-data:
